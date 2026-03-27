@@ -1,149 +1,72 @@
-import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
-import yfinance as yf
+from openai import OpenAI
 
-TICKERS = {
-    "애플 (AAPL)": "AAPL",
-    "테슬라 (TSLA)": "TSLA",
-    "마이크로소프트 (MSFT)": "MSFT",
-    "엔비디아 (NVDA)": "NVDA",
-}
+APP_TITLE = "OpenAI API 챗봇"
+DEFAULT_MODEL = "gpt-4o-mini"
+SYSTEM_PROMPT = "당신은 친절하고 정확한 한국어 AI 챗봇입니다."
 
-st.set_page_config(page_title="미국 빅테크 주가 대시보드", page_icon="📊", layout="wide")
-
-
-@st.cache_data(show_spinner=False)
-def load_price_data(ticker: str, period: str, interval: str) -> pd.DataFrame:
-    df = yf.download(
-        ticker,
-        period=period,
-        interval=interval,
-        auto_adjust=False,
-        progress=False,
-    )
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    df = df.reset_index()
-    df.columns = [str(col).strip() for col in df.columns]
-    return df
+st.set_page_config(page_title=APP_TITLE, page_icon="🤖", layout="centered")
+st.title(APP_TITLE)
+st.caption("Streamlit + OpenAI API")
 
 
-@st.cache_data(show_spinner=False)
-def load_close_data(tickers: list[str], period: str, interval: str) -> pd.DataFrame:
-    close_df = pd.DataFrame()
-    for t in tickers:
-        stock = yf.download(
-            t,
-            period=period,
-            interval=interval,
-            auto_adjust=False,
-            progress=False,
+def get_client() -> OpenAI:
+    api_key = st.secrets.get("OPENAI_API_KEY", "")
+    if not api_key:
+        st.error(
+            "OPENAI_API_KEY가 설정되지 않았습니다. "
+            "Streamlit secrets에 API 키를 추가해 주세요."
         )
-        if stock.empty:
-            continue
-        if isinstance(stock.columns, pd.MultiIndex):
-            stock.columns = stock.columns.get_level_values(0)
-        close_df[t] = stock["Close"]
-    return close_df.dropna(how="all")
+        st.stop()
+    return OpenAI(api_key=api_key)
 
 
-st.title("애플 · 테슬라 · MSFT · 엔비디아 주가 대시보드")
-st.caption("데이터 출처: Yahoo Finance (`yfinance`)")
+if "messages" not in st.session_state:
+    st.session_state.messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "assistant", "content": "안녕하세요! 무엇을 도와드릴까요?"},
+    ]
 
 with st.sidebar:
-    st.header("조회 설정")
-    period = st.selectbox("기간", ["1mo", "3mo", "6mo", "1y", "2y", "5y"], index=3)
-    interval = st.selectbox("봉 간격", ["1d", "1wk", "1mo"], index=0)
-    selected_label = st.selectbox("상세 보기 종목", list(TICKERS.keys()), index=0)
-    compare_labels = st.multiselect(
-        "비교 차트 종목",
-        options=list(TICKERS.keys()),
-        default=list(TICKERS.keys()),
+    st.header("설정")
+    model = st.selectbox(
+        "모델",
+        options=["gpt-4o-mini", "gpt-4.1-mini", "gpt-4.1"],
+        index=0,
     )
+    temperature = st.slider("창의성(temperature)", 0.0, 1.5, 0.7, 0.1)
+    if st.button("대화 초기화"):
+        st.session_state.messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "assistant", "content": "대화를 새로 시작했습니다."},
+        ]
+        st.rerun()
 
-selected_ticker = TICKERS[selected_label]
-compare_tickers = [TICKERS[label] for label in compare_labels] or [selected_ticker]
 
-data = load_price_data(selected_ticker, period, interval)
-close_data = load_close_data(compare_tickers, period, interval)
+for msg in st.session_state.messages:
+    if msg["role"] == "system":
+        continue
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
 
-if data.empty:
-    st.error("상세 종목 데이터를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
-    st.stop()
+user_input = st.chat_input("메시지를 입력하세요...")
+if user_input:
+    st.session_state.messages.append({"role": "user", "content": user_input})
+    with st.chat_message("user"):
+        st.markdown(user_input)
 
-latest = data.iloc[-1]
-prev_close = data["Close"].iloc[-2] if len(data) > 1 else latest["Close"]
-change = latest["Close"] - prev_close
-change_pct = (change / prev_close * 100) if prev_close else 0.0
-high_price = data["High"].max()
-low_price = data["Low"].min()
-avg_volume = data["Volume"].mean()
+    client = get_client()
+    with st.chat_message("assistant"):
+        with st.spinner("생성 중..."):
+            try:
+                response = client.chat.completions.create(
+                    model=model or DEFAULT_MODEL,
+                    messages=st.session_state.messages,
+                    temperature=temperature,
+                )
+                answer = response.choices[0].message.content or "응답이 비어 있습니다."
+            except Exception as exc:
+                answer = f"오류가 발생했습니다: {exc}"
+        st.markdown(answer)
 
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("현재가", f"${latest['Close']:,.2f}", f"${change:+,.2f} ({change_pct:+.2f}%)")
-k2.metric("시가", f"${latest['Open']:,.2f}")
-k3.metric("기간 내 최고가", f"${high_price:,.2f}")
-k4.metric("평균 거래량", f"{avg_volume:,.0f}")
-
-st.subheader("종목 비교 (정규화 수익률)")
-if close_data.empty:
-    st.warning("비교 차트 데이터를 불러오지 못했습니다.")
-else:
-    norm = close_data / close_data.iloc[0] * 100
-    cmp_fig = go.Figure()
-    for t in norm.columns:
-        cmp_fig.add_trace(go.Scatter(x=norm.index, y=norm[t], mode="lines", name=t))
-    cmp_fig.update_layout(
-        xaxis_title="날짜",
-        yaxis_title="기준일=100",
-        template="plotly_white",
-        height=360,
-    )
-    st.plotly_chart(cmp_fig, use_container_width=True)
-
-st.subheader(f"{selected_label} 캔들차트")
-candle_fig = go.Figure(
-    data=[
-        go.Candlestick(
-            x=data["Date"],
-            open=data["Open"],
-            high=data["High"],
-            low=data["Low"],
-            close=data["Close"],
-            name=selected_ticker,
-        )
-    ]
-)
-candle_fig.update_layout(
-    xaxis_title="날짜",
-    yaxis_title="가격(USD)",
-    xaxis_rangeslider_visible=False,
-    template="plotly_white",
-    height=520,
-)
-st.plotly_chart(candle_fig, use_container_width=True)
-
-st.subheader("거래량")
-vol_fig = go.Figure(
-    data=[go.Bar(x=data["Date"], y=data["Volume"], name="Volume", marker_color="#4C78A8")]
-)
-vol_fig.update_layout(
-    xaxis_title="날짜",
-    yaxis_title="거래량",
-    template="plotly_white",
-    height=260,
-)
-st.plotly_chart(vol_fig, use_container_width=True)
-
-with st.expander("원본 데이터 보기"):
-    show_cols = ["Date", "Open", "High", "Low", "Close", "Volume"]
-    st.dataframe(data[show_cols].sort_values("Date", ascending=False), use_container_width=True)
-
-csv_data = data.to_csv(index=False).encode("utf-8-sig")
-st.download_button(
-    label=f"{selected_ticker} CSV 다운로드",
-    data=csv_data,
-    file_name=f"{selected_ticker}_{period}_{interval}.csv",
-    mime="text/csv",
-)
+    st.session_state.messages.append({"role": "assistant", "content": answer})
